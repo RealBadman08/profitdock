@@ -6,6 +6,7 @@ import { TradeTypeIcon } from '@/components/trade-type/trade-type-icon';
 import { api_base } from '@/external/bot-skeleton/services/api/api-base';
 import { CONNECTION_STATUS } from '@/external/bot-skeleton/services/api/observables/connection-status-stream';
 import {
+    getStoredProfitdockAccounts,
     getStoredProfitdockActiveCurrency,
     hasUsableProfitdockStoredSession,
 } from '@/external/bot-skeleton/services/api/profitdock-oauth-session';
@@ -20,6 +21,7 @@ import { evaluateTechnicalStrategy } from '@/utils/analysis/technical-analyzer';
 import { fetchHistoricalTicks } from '@/utils/analysis/tick-fetcher';
 import { startKeepAlive, stopKeepAlive } from '@/utils/keep-alive';
 import {
+    clearProfitdockTradeStatus,
     emitProfitdockTradeStatus,
     subscribeProfitdockTradeStart,
     subscribeProfitdockTradeStop,
@@ -42,6 +44,13 @@ type StrategyLeg = {
     contractType: string;
     label: string;
     predictionMode?: 'barrier' | 'selected_tick' | 'none' | 'multiplier';
+};
+
+type FlipperAccount = {
+    account_type?: string;
+    is_virtual?: boolean;
+    loginid: string;
+    token?: string;
 };
 
 const FLIPPER_MULTIPLIER_OPTIONS = [80, 200, 400, 600, 800];
@@ -99,6 +108,16 @@ type FlipperQuote = {
     payout?: number;
     proposalId: string;
     spot?: number;
+};
+
+type DirectBuyRequest = {
+    contractType: string;
+    currency: string;
+    duration: number;
+    prediction: string | number;
+    predictionMode: 'barrier' | 'selected_tick' | 'none' | 'multiplier';
+    stake: number;
+    symbol: string;
 };
 
 type FlipperPosition = {
@@ -194,7 +213,111 @@ const STRATEGY_PAIRS: StrategyPair[] = [
 const BUTTONS = STRATEGY_PAIRS.flatMap(pair => pair.legs);
 
 const getDerivApi = () => api_base.api as ApiLike | undefined;
+const isDemoAccount = (account?: Partial<FlipperAccount> | null) =>
+    account?.account_type === 'demo' ||
+    account?.is_virtual === true ||
+    /^(VR|VRTC|VRW)/i.test(String(account?.loginid || ''));
 const getActiveTransactionAccountId = () => api_base.account_id || localStorage.getItem('active_loginid') || undefined;
+const TRADE_REQUEST_MIN_INTERVAL_MS = 1000;
+const TRADE_RATE_LIMIT_RETRY_DELAYS_MS = [2000, 5000, 10000, 15000];
+const PROPOSAL_CACHE_TTL_MS = 1500;
+let tradingRequestChain: Promise<void> = Promise.resolve();
+let lastTradingRequestAt = 0;
+const proposalCache = new Map<string, { expiresAt: number; quote: FlipperQuote }>();
+
+const wait = (durationMs: number) => new Promise(resolve => setTimeout(resolve, durationMs));
+
+const getTradingErrorMessage = (error: unknown) => {
+    if (error instanceof Error) return error.message;
+    if (typeof error === 'string') return error;
+    if (error && typeof error === 'object') {
+        const candidate = error as { message?: string; error?: { message?: string } };
+        return candidate.message || candidate.error?.message || '';
+    }
+    return '';
+};
+
+const isRateLimitError = (error: unknown) =>
+    /rate.?limit|too many requests|request frequency|throttl/i.test(getTradingErrorMessage(error));
+
+const isRetryableTradingError = (error: unknown) =>
+    isRateLimitError(error) ||
+    /network|socket|connection|reconnect|timeout|temporar|disconnected|websocket|service unavailable|server busy|try again|not authorized|authorization|session|not initialized/i.test(
+        getTradingErrorMessage(error)
+    );
+
+const SETTLEMENT_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+const BUY_RETRY_DELAYS_MS = [1000, 2000, 4000];
+const FLIPPER_RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000];
+
+const enqueueTradingOperation = async <T,>(operation: () => Promise<T>) => {
+    const request = tradingRequestChain.then(async () => {
+        for (let attempt = 0; ; attempt += 1) {
+            const timeSinceLastRequest = Date.now() - lastTradingRequestAt;
+            if (timeSinceLastRequest < TRADE_REQUEST_MIN_INTERVAL_MS) {
+                await wait(TRADE_REQUEST_MIN_INTERVAL_MS - timeSinceLastRequest);
+            }
+            lastTradingRequestAt = Date.now();
+
+            try {
+                return await operation();
+            } catch (error) {
+                const retryDelay = TRADE_RATE_LIMIT_RETRY_DELAYS_MS[attempt];
+                if (!isRateLimitError(error) || retryDelay === undefined) {
+                    throw error;
+                }
+                await wait(retryDelay);
+            }
+        }
+    });
+
+    tradingRequestChain = request.then(
+        () => undefined,
+        () => undefined
+    );
+    return request;
+};
+
+const sendTradingRequest = async <T extends Record<string, any>>(api: ApiLike, payload: Record<string, unknown>) =>
+    enqueueTradingOperation(async () => {
+        const response = normalizeApiMessage<T>(await api.send(payload));
+        const responseMessage = response?.error ? getDerivErrorMessage(response.error, 'Trading request failed.') : '';
+        if (response?.error && isRateLimitError(responseMessage)) {
+            throw new Error(responseMessage);
+        }
+        return response;
+    });
+
+const sendTradingBatch = async <T extends Record<string, any>>(api: ApiLike, payloads: Record<string, unknown>[]) =>
+    enqueueTradingOperation(async () => {
+        const responses = await Promise.all(
+            payloads.map(async payload => {
+                try {
+                    return normalizeApiMessage<T>(await api.send(payload));
+                } catch (error) {
+                    return { error: { message: getTradingErrorMessage(error) } } as T;
+                }
+            })
+        );
+        const rateLimitedResponse = responses.find(response => {
+            const message = response?.error ? getDerivErrorMessage(response.error, 'Trading request failed.') : '';
+            return response?.error && isRateLimitError(message);
+        });
+        if (rateLimitedResponse) {
+            const hasSuccessfulResponse = responses.some(response => !response?.error);
+            // Keep a successful leg. requestDirectBuyPair retries only the
+            // failed leg so a partial batch never duplicates an already-open
+            // contract.
+            if (!hasSuccessfulResponse) {
+                throw new Error(getDerivErrorMessage(rateLimitedResponse.error, 'Trading request was rate-limited.'));
+            }
+        }
+        return responses;
+    });
+
+const getProposalCacheKey = (payload: Record<string, unknown>) =>
+    JSON.stringify({ accountId: getActiveTransactionAccountId(), payload });
+
 const isDerivSocketOpen = () => Number(getDerivApi()?.connection?.readyState) === WebSocket.OPEN;
 const isSelectedProfitdockAccountSocket = () => {
     if (!isCustomLegacyOAuthDomain()) {
@@ -383,7 +506,18 @@ const createProposalPayload = ({
 };
 
 const requestQuote = async (api: ApiLike, payload: Record<string, unknown>) => {
-    const response = normalizeApiMessage<ProposalResponse>(await api.send(payload));
+    const cacheKey = getProposalCacheKey(payload);
+    const cached = proposalCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+        return cached.quote;
+    }
+
+    const queuedCache = proposalCache.get(cacheKey);
+    if (queuedCache && queuedCache.expiresAt > Date.now()) {
+        return queuedCache.quote;
+    }
+
+    const response = await sendTradingRequest<ProposalResponse>(api, payload);
 
     if (response?.error) {
         const message = getDerivErrorMessage(response.error, 'Unable to fetch a quote.');
@@ -401,7 +535,7 @@ const requestQuote = async (api: ApiLike, payload: Record<string, unknown>) => {
         throw new Error('Deriv returned an incomplete live quote.');
     }
 
-    return {
+    const quote = {
         askPrice: response.proposal.ask_price,
         contractParameters: payload,
         longcode: response.proposal.longcode,
@@ -409,18 +543,19 @@ const requestQuote = async (api: ApiLike, payload: Record<string, unknown>) => {
         spot: response.proposal.spot,
         payout: response.proposal.payout,
     } as FlipperQuote;
+    proposalCache.set(cacheKey, { expiresAt: Date.now() + PROPOSAL_CACHE_TTL_MS, quote });
+    return quote;
 };
 
-const requestDirectBuy = async (
-    api: ApiLike,
-    contractType: string,
-    currency: string,
-    duration: number,
-    prediction: string | number,
-    predictionMode: 'barrier' | 'selected_tick' | 'none' | 'multiplier',
-    stake: number,
-    symbol: string
-) => {
+const createDirectBuyPayload = ({
+    contractType,
+    currency,
+    duration,
+    prediction,
+    predictionMode,
+    stake,
+    symbol,
+}: DirectBuyRequest) => {
     const isMultiplierContract = contractType === 'MULTUP' || contractType === 'MULTDOWN';
 
     const parameters: Record<string, unknown> = {
@@ -476,14 +611,14 @@ const requestDirectBuy = async (
         parameters.selected_tick = prediction;
     }
 
-    const response = normalizeApiMessage<BuyResponse>(
-        await api.send({
-            buy: 1,
-            price: String(stake),
-            parameters,
-        })
-    );
+    return {
+        buy: 1,
+        price: String(stake),
+        parameters,
+    };
+};
 
+const getBuyResponse = (response: BuyResponse) => {
     if (response?.error) {
         throw new Error(getDerivErrorMessage(response.error, 'Unable to buy this contract.'));
     }
@@ -493,6 +628,66 @@ const requestDirectBuy = async (
     }
 
     return response.buy;
+};
+
+const requestDirectBuyPair = async (
+    api: ApiLike,
+    first: DirectBuyRequest,
+    second: DirectBuyRequest,
+    shouldContinue: () => boolean = () => true
+) => {
+    const payloads = [createDirectBuyPayload(first), createDirectBuyPayload(second)];
+    let requestApi = api;
+    let responses: BuyResponse[];
+    try {
+        responses = await sendTradingBatch<BuyResponse>(requestApi, payloads);
+    } catch (error) {
+        responses = payloads.map(() => ({ error: { message: getTradingErrorMessage(error) } }));
+    }
+
+    for (let attempt = 0; ; attempt += 1) {
+        if (!shouldContinue()) {
+            throw new Error('Flipper Switcher was stopped before the pair could be placed.');
+        }
+        const failedIndexes = responses.reduce<number[]>((indexes, response, index) => {
+            if (response?.error) indexes.push(index);
+            return indexes;
+        }, []);
+        if (!failedIndexes.length) break;
+
+        const failedMessages = failedIndexes.map(index => {
+            const error = responses[index]?.error;
+            return error ? getDerivErrorMessage(error, 'Trading request failed.') : 'Trading request failed.';
+        });
+        if (!failedMessages.every(isRetryableTradingError)) break;
+        const retryDelay = BUY_RETRY_DELAYS_MS[Math.min(attempt, BUY_RETRY_DELAYS_MS.length - 1)];
+
+        if (!hasTradingSession()) {
+            try {
+                await api_base.init(true);
+                requestApi = (getDerivApi() as ApiLike | undefined) || requestApi;
+            } catch {
+                // The next request will either recover or return the final error.
+            }
+        }
+
+        await wait(retryDelay);
+        try {
+            const retryResponses = await sendTradingBatch<BuyResponse>(
+                requestApi,
+                failedIndexes.map(index => payloads[index])
+            );
+            failedIndexes.forEach((index, retryIndex) => {
+                responses[index] = retryResponses[retryIndex];
+            });
+        } catch (error) {
+            failedIndexes.forEach(index => {
+                responses[index] = { error: { message: getTradingErrorMessage(error) } };
+            });
+        }
+    }
+
+    return [getBuyResponse(responses[0]), getBuyResponse(responses[1])] as const;
 };
 
 const subscribeToContract = async (
@@ -506,7 +701,13 @@ const subscribeToContract = async (
         const data = normalizeApiMessage<OpenContractResponse>(message);
         const contract = data?.proposal_open_contract;
 
-        if (data?.msg_type !== 'proposal_open_contract' || contract?.contract_id !== contractId) {
+        if (data?.msg_type !== 'proposal_open_contract' || (!data.error && contract?.contract_id !== contractId)) {
+            return;
+        }
+
+        if (data.error) {
+            messageSubscription.unsubscribe();
+            onError(data.error.message || 'Unable to monitor the contract.');
             return;
         }
 
@@ -515,13 +716,11 @@ const subscribeToContract = async (
     });
 
     try {
-        const initialResponse = normalizeApiMessage<OpenContractResponse>(
-            await api.send({
-                contract_id: contractId,
-                proposal_open_contract: 1,
-                subscribe: 1,
-            })
-        );
+        const initialResponse = await sendTradingRequest<OpenContractResponse>(api, {
+            contract_id: contractId,
+            proposal_open_contract: 1,
+            subscribe: 1,
+        });
 
         if (initialResponse?.error) {
             throw new Error(initialResponse.error.message || 'Unable to monitor the contract.');
@@ -573,12 +772,19 @@ const getPairLabelFromLegs = (legs: SelectedStrategyLegs) => {
 const FlipperSwitcherPage = observer(() => {
     const store = useStore();
     const { transactions } = store;
-    const { authData, connectionStatus } = useApiBase();
+    const { accountList, activeLoginid, authData, connectionStatus } = useApiBase();
     const currency = authData?.currency || getStoredProfitdockActiveCurrency() || 'USD';
-    const hasRecoverableSession = useCallback(
-        () => isCustomLegacyOAuthDomain() && hasUsableProfitdockStoredSession(),
-        []
-    );
+    const activeAccount = useMemo(() => {
+        const accountFromHook = activeLoginid
+            ? accountList.find(account => account.loginid === activeLoginid)
+            : accountList.find(account => isDemoAccount(account));
+        const storedAccounts = getStoredProfitdockAccounts();
+        const storedAccount = activeLoginid
+            ? storedAccounts.find(account => account.loginid === activeLoginid)
+            : storedAccounts.find(account => isDemoAccount(account));
+
+        return accountFromHook || storedAccount || (authData?.loginid && isDemoAccount(authData) ? authData : null);
+    }, [accountList, activeLoginid, authData]);
     const [markets, setMarkets] = useState<MarketSymbol[]>(() => getMarketsWithoutStepBoomCrashRange([]));
     const [selectedMarket, setSelectedMarket] = useProfitdockPersistentState('profitdock.flipper.market', '1HZ10V');
     const [customLegs, setCustomLegs] = useProfitdockPersistentState<SelectedStrategyLegs>('profitdock.flipper.legs', [
@@ -608,12 +814,15 @@ const FlipperSwitcherPage = observer(() => {
     const [takeProfit, setTakeProfit] = useProfitdockPersistentState('profitdock.flipper.takeProfit', '');
     const [stopLoss, setStopLoss] = useProfitdockPersistentState('profitdock.flipper.stopLoss', '');
     const [, setPositions] = useState<FlipperPosition[]>([]);
-    const [, setFeedback] = useState('');
+    const [feedback, setFeedback] = useState('');
     const [isRunning, setIsRunning] = useState(false);
+    const isRunningRef = useRef(false);
     const [openMultiplierSlot, setOpenMultiplierSlot] = useState<0 | 1 | null>(null);
     const [, setStats] = useState({ lost: 0, runs: 0, totalPnl: 0, won: 0 });
     const cleanupRef = useRef<Map<number, () => void>>(new Map());
     const runningRef = useRef(false);
+    const flipperRunTokenRef = useRef(0);
+    const flipperRunAbortRef = useRef<AbortController | null>(null);
     // Stores the market the user had selected before the bot started running
     // so we can restore it when the bot stops (especially for All Markets mode)
     const marketBeforeRunRef = useRef<string | null>(null);
@@ -642,7 +851,6 @@ const FlipperSwitcherPage = observer(() => {
     const switchMarketSymbolsRef = useRef(switchMarketSymbols);
     const switchOnLossRef = useRef(switchOnLoss);
     const lossesToSwitchRef = useRef(lossesToSwitch);
-    const roundsRef = useRef(rounds);
     const takeProfitRef = useRef(takeProfit);
     const stopLossRef = useRef(stopLoss);
     const customLegsRef = useRef(customLegs);
@@ -679,9 +887,6 @@ const FlipperSwitcherPage = observer(() => {
         lossesToSwitchRef.current = lossesToSwitch;
     }, [lossesToSwitch]);
     useEffect(() => {
-        roundsRef.current = rounds;
-    }, [rounds]);
-    useEffect(() => {
         takeProfitRef.current = takeProfit;
     }, [takeProfit]);
     useEffect(() => {
@@ -696,15 +901,11 @@ const FlipperSwitcherPage = observer(() => {
     useEffect(() => {
         isAnalysisOnRef.current = isAnalysisOn;
     }, [isAnalysisOn]);
-    // Keep live user stake refs in sync so the loop can detect user changes
-    useEffect(() => {
-        userBaseStakeOneRef.current = stakeOne;
-    }, [stakeOne]);
-    useEffect(() => {
-        userBaseStakeTwoRef.current = stakeTwo;
-    }, [stakeTwo]);
-
     const selectedLegs = useMemo(() => getSelectedLegs(customLegs), [customLegs]);
+
+    useEffect(() => {
+        isRunningRef.current = isRunning;
+    }, [isRunning]);
     const selectedPair = useMemo(
         () => ({
             key: getPairKeyFromLegs(customLegs),
@@ -747,34 +948,78 @@ const FlipperSwitcherPage = observer(() => {
         entryPointRef.current = entryPoint;
     }, [entryPoint]);
 
-    const ensureTradingApi = useCallback(
-        async (forceReconnect = false) => {
-            if (!forceReconnect && hasTradingSession()) {
-                return getDerivApi() || null;
-            }
-
-            if (!hasRecoverableSession()) {
-                return null;
-            }
-
-            try {
+    const ensureTradingApi = useCallback(async () => {
+        if (store.client.is_dummy_active) {
+            // The virtual engine only needs a socket for market ticks. It
+            // must not wait for an authenticated account before it can run.
+            if (!getDerivApi() || !isDerivSocketOpen()) {
                 await api_base.init(true);
-                return hasTradingSession() ? getDerivApi() || null : null;
-            } catch (error) {
-                console.warn('[Flipper Switcher] Trading session recovery failed.', error);
-                return null;
             }
-        },
-        [hasRecoverableSession]
-    );
+
+            const publicApi = getDerivApi();
+            if (!publicApi || !isDerivSocketOpen()) {
+                throw new Error(localize('ProfitDock is still reconnecting to the market feed.'));
+            }
+
+            return publicApi;
+        }
+
+        let currentAccount = activeAccount;
+        if (!currentAccount?.loginid) {
+            throw new Error(localize('Log in to a demo account before running Flipper Switcher.'));
+        }
+
+        if (!store.client.is_dummy_active && !isDemoAccount(activeAccount)) {
+            const demoAccount =
+                accountList.find(account => isDemoAccount(account)) ||
+                getStoredProfitdockAccounts().find(account => isDemoAccount(account));
+
+            if (!demoAccount) {
+                throw new Error(localize('Flipper Switcher trades are demo-only, but no demo account is available.'));
+            }
+
+            currentAccount = demoAccount;
+            localStorage.setItem('active_loginid', demoAccount.loginid);
+            if (demoAccount.token) localStorage.setItem('authToken', demoAccount.token);
+            store.client.setLoginId(demoAccount.loginid);
+            if (demoAccount.currency) store.client.setCurrency(demoAccount.currency);
+        }
+
+        if (localStorage.getItem('active_loginid') !== currentAccount.loginid) {
+            localStorage.setItem('active_loginid', currentAccount.loginid);
+            if (currentAccount.token) {
+                localStorage.setItem('authToken', currentAccount.token);
+            }
+        }
+
+        if (!hasTradingSession()) {
+            if (!isCustomLegacyOAuthDomain() || !hasUsableProfitdockStoredSession()) {
+                throw new Error(localize('Flipper Switcher requires an active demo trading session.'));
+            }
+
+            await api_base.init(true);
+        }
+
+        const api = getDerivApi();
+        if (!api || !hasTradingSession()) {
+            throw new Error(localize('ProfitDock is still reconnecting to the demo trading session.'));
+        }
+
+        return api;
+    }, [accountList, activeAccount, store]);
 
     useEffect(() => {
         let isCancelled = false;
 
         const fetchQuotes = async () => {
-            if (isRunning) return;
-            const api = await ensureTradingApi();
-            if (!api || isCancelled) return;
+            if (isRunningRef.current) return;
+            let api: ApiLike | null = null;
+            try {
+                api = await ensureTradingApi();
+            } catch {
+                return;
+            }
+            if (!api || isCancelled || isRunningRef.current) return;
 
             const duration = toPositiveInteger(durationTicks, 1);
 
@@ -813,6 +1058,7 @@ const FlipperSwitcherPage = observer(() => {
                     );
                     return { askPrice: quote.askPrice, payout: quote.payout || 0 };
                 } catch (error: any) {
+                    if (isRateLimitError(error)) return null;
                     const msg =
                         error?.error?.message ||
                         error?.message ||
@@ -826,7 +1072,7 @@ const FlipperSwitcherPage = observer(() => {
                 fetchLegQuote(selectedLegs?.[1] || null, stakeTwo, predictionTwo),
             ]);
 
-            if (!isCancelled) {
+            if (!isCancelled && !isRunningRef.current) {
                 setQuoteOne(q1);
                 setQuoteTwo(q2);
             }
@@ -844,11 +1090,10 @@ const FlipperSwitcherPage = observer(() => {
         predictionOne,
         predictionTwo,
         entryPoint,
-        turbo,
         durationTicks,
         selectedMarket,
         currency,
-        isRunning,
+        connectionStatus,
         ensureTradingApi,
     ]);
 
@@ -887,13 +1132,16 @@ const FlipperSwitcherPage = observer(() => {
 
     useEffect(() => {
         return () => {
+            flipperRunTokenRef.current += 1;
+            flipperRunAbortRef.current?.abort();
+            flipperRunAbortRef.current = null;
             cleanupRef.current.forEach(cleanup => cleanup());
             cleanupRef.current.clear();
             runningRef.current = false;
         };
     }, []);
 
-    const waitForSettlement = (
+    const waitForSettlementOnce = (
         api: ApiLike,
         contractId: number,
         onUpdate: (contract: any) => void
@@ -934,15 +1182,56 @@ const FlipperSwitcherPage = observer(() => {
         });
     };
 
-    const runFlipperLoop = async () => {
+    const waitForSettlement = async (
+        api: ApiLike,
+        contractId: number,
+        onUpdate: (contract: any) => void,
+        shouldContinue: () => boolean = () => true
+    ): Promise<{ profit: number; won: boolean }> => {
+        for (let attempt = 0; ; attempt += 1) {
+            if (!shouldContinue()) {
+                throw new Error('Flipper Switcher was stopped while contracts were settling.');
+            }
+            try {
+                return await waitForSettlementOnce((getDerivApi() as ApiLike | undefined) || api, contractId, onUpdate);
+            } catch (error) {
+                if (!isRetryableTradingError(error)) {
+                    throw error;
+                }
+                const retryDelay = SETTLEMENT_RETRY_DELAYS_MS[Math.min(attempt, SETTLEMENT_RETRY_DELAYS_MS.length - 1)];
+
+                // A monitor failure does not mean the contract failed. Recreate
+                // the subscription before giving the open contract another chance.
+                if (!hasTradingSession()) {
+                    try {
+                        await api_base.init(true);
+                    } catch {
+                        // The next subscription attempt will surface a final error
+                        // if the session cannot be restored.
+                    }
+                }
+                await wait(retryDelay);
+            }
+        }
+    };
+
+    const runFlipperLoop = async (
+        initialStakeOne: number,
+        initialStakeTwo: number,
+        runLegs: [StrategyLeg, StrategyLeg],
+        runToken: number,
+        runSignal: AbortSignal
+    ) => {
+        const isCurrentRun = () => runningRef.current && flipperRunTokenRef.current === runToken;
+
         try {
-            let currentStakeOne = toPositiveNumber(stakeOne, 0);
-            let currentStakeTwo = toPositiveNumber(stakeTwo, 0);
+            let currentStakeOne = initialStakeOne;
+            let currentStakeTwo = initialStakeTwo;
             baseStakeOneRef.current = currentStakeOne;
             baseStakeTwoRef.current = currentStakeTwo;
             // Initialize user-base refs to the same so change detection works
-            userBaseStakeOneRef.current = stakeOne;
-            userBaseStakeTwoRef.current = stakeTwo;
+            userBaseStakeOneRef.current = roundStakeValue(currentStakeOne);
+            userBaseStakeTwoRef.current = roundStakeValue(currentStakeTwo);
 
             let currentLossStreakOne = 0;
             let currentLossStreakTwo = 0;
@@ -950,13 +1239,10 @@ const FlipperSwitcherPage = observer(() => {
             let currentSessionPnl = 0;
 
             const getSessionStopMessage = () => {
-                const maxRuns = toPositiveInteger(roundsRef.current, 0);
+                // Flipper continues opening concurrent pairs until a monetary
+                // limit or an explicit Stop action ends the session.
                 const takeProfitLimit = toPositiveNumber(takeProfitRef.current);
                 const stopLossLimit = toPositiveNumber(stopLossRef.current);
-
-                if (maxRuns > 0 && currentRunCount >= maxRuns) {
-                    return localize('Rounds limit reached. Stopped.');
-                }
 
                 if (takeProfitLimit > 0 && currentSessionPnl >= takeProfitLimit) {
                     return localize('Take profit reached. Stopped.');
@@ -967,6 +1253,51 @@ const FlipperSwitcherPage = observer(() => {
                 }
 
                 return '';
+            };
+
+            const getTradingApiForRun = async () => {
+                for (let attempt = 0; isCurrentRun(); attempt += 1) {
+                    try {
+                        return await ensureTradingApi();
+                    } catch (error) {
+                        if (!isRetryableTradingError(error)) {
+                            throw error;
+                        }
+
+                        setFeedback(localize('Flipper is reconnecting to the demo trading session...'));
+                        try {
+                            await api_base.init(true);
+                        } catch {
+                            // Keep the run active and retry while the user has not stopped it.
+                        }
+                        const retryDelay =
+                            FLIPPER_RECONNECT_DELAYS_MS[Math.min(attempt, FLIPPER_RECONNECT_DELAYS_MS.length - 1)];
+                        await wait(retryDelay);
+                    }
+                }
+
+                return null;
+            };
+
+            const syncUserStakeInputs = () => {
+                const latestStakeOne = toPositiveNumber(userBaseStakeOneRef.current, 0);
+                const latestStakeTwo = toPositiveNumber(userBaseStakeTwoRef.current, 0);
+
+                // Only refs written by the input onChange handler represent a
+                // new user value. The loop's setStakeOne/setStakeTwo calls are
+                // display updates and must never become a new martingale base.
+                if (latestStakeOne > 0 && latestStakeOne !== baseStakeOneRef.current) {
+                    baseStakeOneRef.current = latestStakeOne;
+                    currentStakeOne = latestStakeOne;
+                    currentLossStreakOne = 0;
+                    setStakeOne(roundStakeValue(latestStakeOne));
+                }
+                if (latestStakeTwo > 0 && latestStakeTwo !== baseStakeTwoRef.current) {
+                    baseStakeTwoRef.current = latestStakeTwo;
+                    currentStakeTwo = latestStakeTwo;
+                    currentLossStreakTwo = 0;
+                    setStakeTwo(roundStakeValue(latestStakeTwo));
+                }
             };
 
             const updatePositionsUi = (contract: any, legIndex: number, activeLegs: any) => {
@@ -1036,8 +1367,7 @@ const FlipperSwitcherPage = observer(() => {
 
                 // If no analysis and no entry digit required, just return the first candidate
                 if (!isAnalysisOn && (!hasEntryDigit || !shouldWaitForDigitEntry)) {
-                    if (!turboRef.current) await new Promise(r => setTimeout(r, 500));
-                    return candidateMarkets[0];
+                    return isCurrentRun() ? candidateMarkets[0] : '';
                 }
 
                 return new Promise<string>(resolve => {
@@ -1048,9 +1378,17 @@ const FlipperSwitcherPage = observer(() => {
                         if (resolved) return;
                         resolved = true;
                         subs.forEach(s => s.unsubscribe());
+                        runSignal.removeEventListener('abort', abortListener);
                         if (reason) setFeedback(`[Analysis] Triggered on ${symbol}: ${reason}`);
                         resolve(symbol);
                     };
+
+                    const abortListener = () => handleResolve('');
+                    if (runSignal.aborted || !isCurrentRun()) {
+                        handleResolve('');
+                        return;
+                    }
+                    runSignal.addEventListener('abort', abortListener, { once: true });
 
                     const isOverUnder = activeLegs.some(
                         l => l.contractType === 'DIGITOVER' || l.contractType === 'DIGITUNDER'
@@ -1069,6 +1407,10 @@ const FlipperSwitcherPage = observer(() => {
 
                         const sub = api.onMessage().subscribe(async (message: any) => {
                             if (resolved) return;
+                            if (!isCurrentRun()) {
+                                handleResolve('');
+                                return;
+                            }
                             const data = normalizeApiMessage(message);
 
                             if (data.msg_type === 'tick' && data.tick?.symbol === marketSymbol) {
@@ -1091,7 +1433,7 @@ const FlipperSwitcherPage = observer(() => {
                                 // 2. Advanced Analysis Logic
                                 if (isAnalysisOn && tickHistoryPromise) {
                                     const history = await tickHistoryPromise;
-                                    if (!history) return;
+                                    if (!history || !isCurrentRun()) return;
 
                                     // Append live tick to history to keep it updated
                                     history.push({ epoch: data.tick.epoch, quote: data.tick.quote });
@@ -1126,12 +1468,11 @@ const FlipperSwitcherPage = observer(() => {
                 });
             };
 
-            while (runningRef.current) {
-                const activeLegs = selectedLegs;
+            while (isCurrentRun()) {
+                const activeLegs = runLegs;
                 const baseMarketInfo = selectedMarketInfoRef.current;
                 if (!activeLegs || !baseMarketInfo) {
-                    setIsRunning(false);
-                    runningRef.current = false;
+                    setFeedback(localize('Choose a market and two contracts before running Flipper Switcher.'));
                     break;
                 }
 
@@ -1141,20 +1482,12 @@ const FlipperSwitcherPage = observer(() => {
                     break;
                 }
 
-                // --- LIVE SETTINGS UPDATE: pick up any stake/settings the user changed mid-run ---
-                const latestStakeOne = toPositiveNumber(userBaseStakeOneRef.current, 0);
-                const latestStakeTwo = toPositiveNumber(userBaseStakeTwoRef.current, 0);
-                // Only reset to user's new value if we're currently at base (i.e. no martingale escalation pending)
-                if (latestStakeOne > 0 && latestStakeOne !== baseStakeOneRef.current) {
-                    baseStakeOneRef.current = latestStakeOne;
-                    currentStakeOne = latestStakeOne;
-                }
-                if (latestStakeTwo > 0 && latestStakeTwo !== baseStakeTwoRef.current) {
-                    baseStakeTwoRef.current = latestStakeTwo;
-                    currentStakeTwo = latestStakeTwo;
-                }
+                // Pick up only values the user actually typed, never the
+                // martingale amount the loop last displayed.
+                syncUserStakeInputs();
 
-                const api: any = await ensureTradingApi();
+                const api = await getTradingApiForRun();
+                if (!api || !isCurrentRun()) break;
 
                 const marketCandidates =
                     switchMarketRef.current && switchMarketSymbolsRef.current.length > 0
@@ -1172,20 +1505,12 @@ const FlipperSwitcherPage = observer(() => {
                 if (store.client.is_dummy_active) {
                     if (store.client.dummy_balance <= 0.35) {
                         console.warn('[Flipper Virtual] Insufficient balance:', store.client.dummy_balance);
-                        setIsRunning(false);
-                        runningRef.current = false;
-                        window.alert('Insufficient balance. Your virtual balance is too low to trade.');
+                        setFeedback('Insufficient balance. Your virtual balance is too low to trade.');
                         break;
                     }
                     await virtualEngine['_requestTicks']?.(orderedCandidates[0].symbol);
                     // No need to override `api` here; the global interceptor in api-base.ts
                     // automatically routes proposal/buy/sell to virtualEngine and lets ticks pass through!
-                }
-
-                if (!api) {
-                    setIsRunning(false);
-                    runningRef.current = false;
-                    break;
                 }
 
                 // If 'All Markets' is selected, scan every available market for the best entry
@@ -1195,7 +1520,7 @@ const FlipperSwitcherPage = observer(() => {
                     : orderedCandidates.map(m => m.symbol);
 
                 const winningSymbol = await waitForEntryTrigger(candidateSymbols, api, activeLegs);
-                if (!runningRef.current) break;
+                if (!isCurrentRun() || !winningSymbol) break;
 
                 // Rearrange orderedCandidates so the winning symbol is first for execution
                 const winningMarketIndex = orderedCandidates.findIndex(m => m.symbol === winningSymbol);
@@ -1208,7 +1533,7 @@ const FlipperSwitcherPage = observer(() => {
                     orderedCandidates[0] = orderedCandidates[winningMarketIndex];
                     orderedCandidates[winningMarketIndex] = temp;
                 }
-                if (!runningRef.current) break;
+                if (!isCurrentRun()) break;
 
                 const duration = toPositiveInteger(durationTicksRef.current, 1);
 
@@ -1230,33 +1555,37 @@ const FlipperSwitcherPage = observer(() => {
                 const predOne = getPredictionValue(predictionOneRef.current, activeLegs[0]);
                 const predTwo = getPredictionValue(predictionTwoRef.current, activeLegs[1]);
 
+                // The user may have edited a stake while entry analysis was
+                // waiting. Read it again immediately before the pair buy.
+                syncUserStakeInputs();
+
                 let activeMarketInfo = null;
                 let firstId: any, secondId: any;
 
                 for (const marketInfo of orderedCandidates) {
                     try {
-                        const [b1, b2] = await Promise.all([
-                            requestDirectBuy(
-                                api,
-                                activeLegs[0].contractType,
+                        const [b1, b2] = await requestDirectBuyPair(
+                            api,
+                            {
+                                contractType: activeLegs[0].contractType,
                                 currency,
                                 duration,
-                                predOne,
-                                activeLegs[0].predictionMode || 'none',
-                                currentStakeOne,
-                                marketInfo.symbol
-                            ),
-                            requestDirectBuy(
-                                api,
-                                activeLegs[1].contractType,
+                                prediction: predOne,
+                                predictionMode: activeLegs[0].predictionMode || 'none',
+                                stake: currentStakeOne,
+                                symbol: marketInfo.symbol,
+                            },
+                            {
+                                contractType: activeLegs[1].contractType,
                                 currency,
                                 duration,
-                                predTwo,
-                                activeLegs[1].predictionMode || 'none',
-                                currentStakeTwo,
-                                marketInfo.symbol
-                            ),
-                        ]);
+                                prediction: predTwo,
+                                predictionMode: activeLegs[1].predictionMode || 'none',
+                                stake: currentStakeTwo,
+                                symbol: marketInfo.symbol,
+                            },
+                            isCurrentRun
+                        );
                         firstId = b1.contract_id;
                         secondId = b2.contract_id;
                         activeMarketInfo = marketInfo;
@@ -1279,8 +1608,8 @@ const FlipperSwitcherPage = observer(() => {
                 currentRunIdRef.current = Date.now();
 
                 const [r1, r2] = await Promise.all([
-                    waitForSettlement(api, firstId, c => updatePositionsUi(c, 0, activeLegs)),
-                    waitForSettlement(api, secondId, c => updatePositionsUi(c, 1, activeLegs)),
+                    waitForSettlement(api, firstId, c => updatePositionsUi(c, 0, activeLegs), isCurrentRun),
+                    waitForSettlement(api, secondId, c => updatePositionsUi(c, 1, activeLegs), isCurrentRun),
                 ]);
 
                 const netProfit = r1.profit + r2.profit;
@@ -1392,22 +1721,28 @@ const FlipperSwitcherPage = observer(() => {
                         setFeedback(
                             `Switched market to ${nextM.display_name || nextM.symbol} after ${lossesT} losses on a leg.`
                         );
-                        if (!turboRef.current) await new Promise(r => setTimeout(r, 1000));
                     }
                 }
             }
         } catch (error) {
             console.error('[FlipperLoop Error]', error);
-            setFeedback(error instanceof Error ? error.message : 'Flipper Switcher stopped due to an error.');
-        } finally {
-            setIsRunning(false);
-            runningRef.current = false;
-            // Always restore the market the user had before running and stop keep-alive
-            if (marketBeforeRunRef.current) {
-                setSelectedMarket(marketBeforeRunRef.current);
-                marketBeforeRunRef.current = null;
+            if (isCurrentRun()) {
+                setFeedback(error instanceof Error ? error.message : 'Flipper Switcher stopped due to an error.');
             }
-            stopKeepAlive();
+        } finally {
+            // An older loop can finish after a new run has started. It must not
+            // clear the newer run's status, market selection, or keep-alive.
+            if (flipperRunTokenRef.current === runToken) {
+                setIsRunning(false);
+                runningRef.current = false;
+                flipperRunAbortRef.current = null;
+                // Always restore the market the user had before running and stop keep-alive
+                if (marketBeforeRunRef.current) {
+                    setSelectedMarket(marketBeforeRunRef.current);
+                    marketBeforeRunRef.current = null;
+                }
+                stopKeepAlive();
+            }
         }
     };
 
@@ -1425,6 +1760,9 @@ const FlipperSwitcherPage = observer(() => {
 
     const handleRun = () => {
         if (runningRef.current) {
+            flipperRunTokenRef.current += 1;
+            flipperRunAbortRef.current?.abort();
+            flipperRunAbortRef.current = null;
             runningRef.current = false;
             setIsRunning(false);
             resetStakeInputsToInitial();
@@ -1443,8 +1781,11 @@ const FlipperSwitcherPage = observer(() => {
             return;
         }
 
-        const firstStake = toPositiveNumber(stakeOne, 0);
-        const secondStake = toPositiveNumber(stakeTwo, 0);
+        // The visible stake fields show the current martingale amount while a
+        // run is active. Start every new session from the latest value the user
+        // entered, not from that display value left by the previous run.
+        const firstStake = toPositiveNumber(userBaseStakeOneRef.current, 0);
+        const secondStake = toPositiveNumber(userBaseStakeTwoRef.current, 0);
 
         if (firstStake <= 0 || secondStake <= 0) {
             setFeedback(localize('Enter a stake for both selected contracts before running Flipper Switcher.'));
@@ -1459,25 +1800,38 @@ const FlipperSwitcherPage = observer(() => {
             }
         }
 
-        const quoteError = quoteOne?.error || quoteTwo?.error;
-        if (quoteError) {
-            setFeedback(quoteError);
-            return;
-        }
-
         currentRoundRef.current = 0;
         currentRunIdRef.current = 0;
         processedRunIdsRef.current = new Set();
         runCountRef.current = 0;
         sessionPnlRef.current = 0;
         lossStreakRef.current = 0;
+        setFeedback('');
         // Initialize direct ref-based martingale tracking
         baseStakeOneRef.current = firstStake;
         baseStakeTwoRef.current = secondStake;
         stakeOneRef.current = firstStake;
         stakeTwoRef.current = secondStake;
+        userBaseStakeOneRef.current = roundStakeValue(firstStake);
+        userBaseStakeTwoRef.current = roundStakeValue(secondStake);
+        durationTicksRef.current = durationTicks;
+        entryPointRef.current = entryPoint;
+        predictionOneRef.current = predictionOne;
+        predictionTwoRef.current = predictionTwo;
+        switchMarketRef.current = switchMarket;
+        switchMarketSymbolsRef.current = switchMarketSymbols;
+        switchOnLossRef.current = switchOnLoss;
+        lossesToSwitchRef.current = lossesToSwitch;
+        takeProfitRef.current = takeProfit;
+        stopLossRef.current = stopLoss;
+        customLegsRef.current = customLegs;
         setStakeOne(roundStakeValue(firstStake));
         setStakeTwo(roundStakeValue(secondStake));
+        flipperRunAbortRef.current?.abort();
+        const runToken = flipperRunTokenRef.current + 1;
+        flipperRunTokenRef.current = runToken;
+        const runController = new AbortController();
+        flipperRunAbortRef.current = runController;
         runningRef.current = true;
         setIsRunning(true);
         // Store current market selection so we can restore it after stopping
@@ -1490,23 +1844,32 @@ const FlipperSwitcherPage = observer(() => {
         if (entryPoint !== '') {
             setFeedback(localize('Waiting for entry digit to appear...'));
         }
-        void runFlipperLoop();
+        void runFlipperLoop(firstStake, secondStake, selectedLegs, runToken, runController.signal);
     };
 
     useEffect(() => {
         emitProfitdockTradeStatus({
             canStop: isRunning,
             feature: 'flipper',
-            label: isRunning ? localize('Flipper is running') : localize('Flipper is not running'),
+            label: isRunning
+                ? localize('Flipper is running')
+                : feedback && !feedback.includes('will stop') && !feedback.startsWith('[Analysis')
+                  ? `${localize('Flipper is not running')}: ${feedback}`
+                  : localize('Flipper is not running'),
             running: isRunning,
         });
-    }, [isRunning]);
+
+        return () => clearProfitdockTradeStatus('flipper');
+    }, [feedback, isRunning]);
 
     useEffect(
         () =>
             subscribeProfitdockTradeStop(request => {
                 if (request.feature && request.feature !== 'flipper') return;
 
+                flipperRunTokenRef.current += 1;
+                flipperRunAbortRef.current?.abort();
+                flipperRunAbortRef.current = null;
                 runningRef.current = false;
                 setIsRunning(false);
                 resetStakeInputsToInitial();
@@ -1595,11 +1958,18 @@ const FlipperSwitcherPage = observer(() => {
                                 <div className='flipper-page__stake-input-wrapper'>
                                     <input
                                         value={index === 0 ? stakeOne : stakeTwo}
-                                        onChange={event =>
-                                            index === 0
-                                                ? setStakeOne(event.target.value)
-                                                : setStakeTwo(event.target.value)
-                                        }
+                                        onChange={event => {
+                                            const nextStake = event.target.value;
+                                            if (index === 0) {
+                                                userBaseStakeOneRef.current = nextStake;
+                                                stakeOneRef.current = toPositiveNumber(nextStake, 0);
+                                                setStakeOne(nextStake);
+                                            } else {
+                                                userBaseStakeTwoRef.current = nextStake;
+                                                stakeTwoRef.current = toPositiveNumber(nextStake, 0);
+                                                setStakeTwo(nextStake);
+                                            }
+                                        }}
                                         inputMode='decimal'
                                     />
                                     {quote && (
@@ -1620,11 +1990,16 @@ const FlipperSwitcherPage = observer(() => {
                                 {localize('Mult x')}
                                 <input
                                     value={index === 0 ? martingaleOne : martingaleTwo}
-                                    onChange={event =>
-                                        index === 0
-                                            ? setMartingaleOne(event.target.value)
-                                            : setMartingaleTwo(event.target.value)
-                                    }
+                                    onChange={event => {
+                                        const nextMultiplier = event.target.value;
+                                        if (index === 0) {
+                                            martingaleOneRef.current = nextMultiplier;
+                                            setMartingaleOne(nextMultiplier);
+                                        } else {
+                                            martingaleTwoRef.current = nextMultiplier;
+                                            setMartingaleTwo(nextMultiplier);
+                                        }
+                                    }}
                                     inputMode='decimal'
                                 />
                             </label>
@@ -1653,11 +2028,16 @@ const FlipperSwitcherPage = observer(() => {
                                     ) : (
                                         <input
                                             value={index === 0 ? predictionOne : predictionTwo}
-                                            onChange={event =>
-                                                index === 0
-                                                    ? setPredictionOne(event.target.value)
-                                                    : setPredictionTwo(event.target.value)
-                                            }
+                                            onChange={event => {
+                                                const nextPrediction = event.target.value;
+                                                if (index === 0) {
+                                                    predictionOneRef.current = nextPrediction;
+                                                    setPredictionOne(nextPrediction);
+                                                } else {
+                                                    predictionTwoRef.current = nextPrediction;
+                                                    setPredictionTwo(nextPrediction);
+                                                }
+                                            }}
                                             inputMode='text'
                                         />
                                     )}
@@ -1714,7 +2094,10 @@ const FlipperSwitcherPage = observer(() => {
                     })()}
                     <input
                         value={durationTicks}
-                        onChange={event => setDurationTicks(event.target.value)}
+                        onChange={event => {
+                            durationTicksRef.current = event.target.value;
+                            setDurationTicks(event.target.value);
+                        }}
                         inputMode='numeric'
                     />
                 </label>
@@ -1722,7 +2105,10 @@ const FlipperSwitcherPage = observer(() => {
                     {localize('Entry Point (digit)')}
                     <input
                         value={entryPoint}
-                        onChange={event => setEntryPoint(event.target.value)}
+                        onChange={event => {
+                            entryPointRef.current = event.target.value;
+                            setEntryPoint(event.target.value);
+                        }}
                         inputMode='numeric'
                     />
                 </label>
@@ -1748,7 +2134,10 @@ const FlipperSwitcherPage = observer(() => {
                     {localize('Losses to switch')}
                     <input
                         value={lossesToSwitch}
-                        onChange={event => setLossesToSwitch(event.target.value)}
+                        onChange={event => {
+                            lossesToSwitchRef.current = event.target.value;
+                            setLossesToSwitch(event.target.value);
+                        }}
                         inputMode='numeric'
                     />
                 </label>
@@ -1767,13 +2156,23 @@ const FlipperSwitcherPage = observer(() => {
                     {localize('Take Profit ($)')}
                     <input
                         value={takeProfit}
-                        onChange={event => setTakeProfit(event.target.value)}
+                        onChange={event => {
+                            takeProfitRef.current = event.target.value;
+                            setTakeProfit(event.target.value);
+                        }}
                         inputMode='decimal'
                     />
                 </label>
                 <label className='flipper-page__field'>
                     {localize('Stop Loss ($)')}
-                    <input value={stopLoss} onChange={event => setStopLoss(event.target.value)} inputMode='decimal' />
+                    <input
+                        value={stopLoss}
+                        onChange={event => {
+                            stopLossRef.current = event.target.value;
+                            setStopLoss(event.target.value);
+                        }}
+                        inputMode='decimal'
+                    />
                 </label>
             </section>
 

@@ -15,6 +15,7 @@ import { normalizeMartingaleMultiplier, roundMartingaleStake } from '@/hooks/use
 import { useProfitdockPersistentState } from '@/hooks/useProfitdockPersistentState';
 import { useStore } from '@/hooks/useStore';
 import {
+    clearProfitdockTradeStatus,
     emitProfitdockTradeStatus,
     subscribeProfitdockTradeStart,
     subscribeProfitdockTradeStop,
@@ -466,6 +467,21 @@ const CorsaPage = observer(() => {
     const watchedMarketSymbols = useMemo(() => watchedMarkets.map(market => market.symbol), [watchedMarkets]);
 
     const ensureTradingApi = useCallback(async (forceReconnect = false) => {
+        if (client.is_dummy_active) {
+            // Corsa's virtual contract path uses the public tick feed and the
+            // virtual trade interceptor; it should not be blocked by account
+            // authorization state.
+            if (!getDerivApi() || !isDerivSocketOpen() || forceReconnect) {
+                try {
+                    await api_base.init(true);
+                } catch (error) {
+                    console.warn('[Corsa] Virtual market feed recovery failed.', error);
+                }
+            }
+
+            return getDerivApi() && isDerivSocketOpen() ? getDerivApi() || null : null;
+        }
+
         if (!forceReconnect && hasTradingSession()) return getDerivApi() || null;
         if (!isCustomLegacyOAuthDomain() || !hasUsableProfitdockStoredSession()) return null;
         try {
@@ -475,7 +491,7 @@ const CorsaPage = observer(() => {
             console.warn('[Corsa] Trading session recovery failed.', error);
             return null;
         }
-    }, []);
+    }, [client]);
 
     // Keep refs in sync so callbacks always use the latest values
 
@@ -650,8 +666,8 @@ const CorsaPage = observer(() => {
         });
     };
 
-    const runCorsaLoopForMarket = (symbol: string) => {
-        let currentStake = toPositiveNumber(stake, 0);
+    const runCorsaLoopForMarket = (symbol: string, initialStake: number) => {
+        let currentStake = initialStake;
         baseStakeRef.current = currentStake;
         const existingDetector = detectors[symbol];
         const detector = existingDetector
@@ -892,6 +908,11 @@ const CorsaPage = observer(() => {
             return;
         }
         baseStakeRef.current = baseStake;
+        martingaleRef.current = martingale;
+        contractTypeRef.current = contractType;
+        signalStreakRef.current = signalStreak;
+        predictionRef.current = prediction;
+        durationTicksRef.current = durationTicks;
         activeByMarketRef.current = {};
         processedSignalRef.current = {};
         isRunningRef.current = true;
@@ -899,7 +920,7 @@ const CorsaPage = observer(() => {
         // Do NOT reset detectors - preserve existing digit history
         setIsRunning(true);
 
-        watchedMarketSymbols.forEach(symbol => runCorsaLoopForMarket(symbol));
+        watchedMarketSymbols.forEach(symbol => runCorsaLoopForMarket(symbol, baseStake));
     };
 
     useEffect(() => {
@@ -909,6 +930,8 @@ const CorsaPage = observer(() => {
             label: isRunning ? localize('Corsa is running') : localize('Corsa is not running'),
             running: isRunning,
         });
+
+        return () => clearProfitdockTradeStatus('corsa');
     }, [isRunning]);
 
     useEffect(
