@@ -37,7 +37,10 @@ export const setAccountList = (accountList: TAuthData['account_list']) => {
 
 // Set the auth data
 export const setAuthData = (authData: TAuthData | null) => {
-    if (authData?.loginid) {
+    // Auth responses can identify the socket's default account. That is not
+    // necessarily the account the user selected in the switcher, so only use
+    // it as the initial value when no explicit selection exists.
+    if (authData?.loginid && !localStorage.getItem('active_loginid')) {
         localStorage.setItem('active_loginid', authData.loginid);
     }
     authData$.next(authData);

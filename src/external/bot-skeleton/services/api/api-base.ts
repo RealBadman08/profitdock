@@ -402,6 +402,13 @@ class APIBase {
                 throw new Error('ProfitDock could not find any authorized Deriv accounts.');
             }
 
+            // An account switch is an explicit user choice. If the live
+            // refresh cannot return that account, stop the reconnect instead
+            // of silently replacing it with the first account (usually demo).
+            if (active_loginid && !stored_accounts.some(account => account.loginid === active_loginid)) {
+                throw new Error(`ProfitDock could not verify the selected Deriv account ${active_loginid}.`);
+            }
+
             let resolved_loginid =
                 stored_accounts.find(account => account.loginid === active_loginid)?.loginid ||
                 active_loginid ||
@@ -470,12 +477,16 @@ class APIBase {
                         stored_accounts
                     );
 
-                    if (authorized_info?.loginid) {
+                    if (authorized_info?.loginid && (!active_loginid || authorized_info.loginid === active_loginid)) {
                         resolved_loginid = authorized_info.loginid;
                     }
 
                     if (authorized_info?.account_list?.length) {
                         stored_accounts = authorized_info.account_list;
+                    }
+
+                    if (active_loginid && resolved_loginid !== active_loginid) {
+                        throw new Error(`ProfitDock could not verify the selected Deriv account ${active_loginid}.`);
                     }
                 } catch (authorize_error) {
                     this.has_authenticated_profitdock_socket = false;

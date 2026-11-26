@@ -217,7 +217,15 @@ export const getStoredProfitdockActiveAccount = () => {
     const active_loginid = getActiveProfitdockLoginId();
     const stored_accounts = getStoredProfitdockAccounts();
 
-    return stored_accounts.find(account => account.loginid === active_loginid) || stored_accounts[0] || null;
+    // Do not silently replace an explicitly selected account with the first
+    // cached account. During an account switch the live account refresh can
+    // briefly lag behind localStorage; returning the first account here would
+    // make the UI jump back to demo while the selected account is reconnecting.
+    if (active_loginid) {
+        return stored_accounts.find(account => account.loginid === active_loginid) || null;
+    }
+
+    return stored_accounts[0] || null;
 };
 
 export const getStoredProfitdockActiveCurrency = () => getStoredProfitdockActiveAccount()?.currency || '';
@@ -304,7 +312,7 @@ export const persistProfitdockAccounts = (accounts: TOptionsAccountResponse[], a
     localStorage.setItem('client.accounts', JSON.stringify(normalized_accounts));
 
     const active_loginid = localStorage.getItem('active_loginid');
-    if (!active_loginid || !accounts_list[active_loginid]) {
+    if (!active_loginid && normalized_accounts[0]?.loginid) {
         localStorage.setItem('active_loginid', normalized_accounts[0].loginid);
     }
 
@@ -363,8 +371,15 @@ export const ensureProfitdockOptionsAccounts = async (
     access_token: string,
     seed_accounts: TOptionsAccountResponse[] = []
 ) => {
+    const selected_loginid = typeof window !== 'undefined' ? localStorage.getItem('active_loginid') || '' : '';
+    const cached_selected_account = getStoredProfitdockAccounts().find(
+        account => account.loginid === selected_loginid
+    );
     let normalized_accounts = mergeStoredAccounts(
-        (seed_accounts
+        ([
+            ...(cached_selected_account ? [cached_selected_account] : []),
+            ...seed_accounts,
+        ]
             .map(account => normalizeOptionsAccount(account, access_token))
             .filter(Boolean) as TStoredAccount[]) || []
     );

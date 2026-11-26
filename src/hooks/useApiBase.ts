@@ -77,7 +77,9 @@ export const useApiBase = () => {
         });
         const authDataSubscription = authData$.subscribe(authData => {
             setAuthData(authData);
-            setActiveLoginid(authData?.loginid ?? (hasStoredProfitdockSession() ? getStoredLoginid() : ''));
+            // Keep the account selected in the switcher. Auth data describes
+            // the socket response and may contain Deriv's default account.
+            setActiveLoginid(getStoredLoginid() || authData?.loginid || '');
         });
 
         return () => {
