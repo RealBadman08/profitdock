@@ -159,7 +159,13 @@ const AccountSwitcher = observer(({ activeAccount }: TAccountSwitcher) => {
         Analytics.setAttributes({
             account_type,
         });
-        await api_base?.init(true);
+        try {
+            await api_base?.init(true);
+        } catch (error) {
+            console.error('[ProfitDock Auth] Account switch failed:', error);
+            // Keep the selected account visible, but do not claim the session is
+            // connected until its account-scoped trading socket is ready.
+        }
         client.setIsLoggedIn(Boolean(api_base.is_authorized || api_base.has_authenticated_profitdock_socket));
         const search_params = new URLSearchParams(window.location.search);
         if (!selected_account) return;

@@ -42,7 +42,7 @@ export const AccountSwitcherWalletItem = observer(
 
         const switchAccount = async (loginId: number) => {
             const account_list = JSON.parse(localStorage.getItem('accountsList') ?? '{}');
-            const token = account_list[loginId];
+            const token = account_list[String(loginId)] || localStorage.getItem('authToken');
 
             // If token is missing, store the currency in session storage and return
             if (!token) {
@@ -68,7 +68,11 @@ export const AccountSwitcherWalletItem = observer(
             Analytics.setAttributes({
                 account_type,
             });
-            await api_base?.init(true);
+            try {
+                await api_base?.init(true);
+            } catch (error) {
+                console.error('[ProfitDock Auth] Wallet account switch failed:', error);
+            }
             closeAccountsDialog();
 
             const client_accounts = JSON.parse(localStorage.getItem('clientAccounts') ?? '{}');
