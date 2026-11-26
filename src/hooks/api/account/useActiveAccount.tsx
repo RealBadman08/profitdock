@@ -17,13 +17,13 @@ const useActiveAccount = ({ allBalanceData }: { allBalanceData: Balance | null }
         return accountList?.length ? accountList : getStoredProfitdockAccounts();
     }, [accountList]);
 
-    const activeAccount = useMemo(
-        () =>
-            effectiveAccountList?.find(account => account.loginid === activeLoginid) ||
-            getStoredProfitdockActiveAccount() ||
-            effectiveAccountList?.[0],
-        [activeLoginid, effectiveAccountList]
-    );
+    const activeAccount = useMemo(() => {
+        if (activeLoginid) {
+            return effectiveAccountList?.find(account => account.loginid === activeLoginid) || getStoredProfitdockActiveAccount();
+        }
+
+        return getStoredProfitdockActiveAccount() || effectiveAccountList?.[0];
+    }, [activeLoginid, effectiveAccountList]);
 
     const currentBalanceData = allBalanceData?.accounts?.[activeAccount?.loginid ?? ''];
 

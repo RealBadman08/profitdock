@@ -33,7 +33,7 @@ export const AccountSwitcherWalletItem = observer(
 
         const {
             ui: { is_dark_mode_on },
-            client: { loginid: active_loginid, is_eu },
+            client: { loginid: active_loginid, is_eu, setCurrency, setLoginId },
         } = useStore();
 
         const theme = is_dark_mode_on ? 'dark' : 'light';
@@ -60,6 +60,8 @@ export const AccountSwitcherWalletItem = observer(
 
             localStorage.setItem('authToken', token);
             localStorage.setItem('active_loginid', loginId.toString());
+            setLoginId(loginId.toString());
+            if (currency) setCurrency(currency);
             const account_type =
                 loginId
                     .toString()
