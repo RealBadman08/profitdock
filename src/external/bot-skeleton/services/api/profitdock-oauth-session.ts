@@ -371,13 +371,10 @@ export const ensureProfitdockOptionsAccounts = async (
     access_token: string,
     seed_accounts: TOptionsAccountResponse[] = []
 ) => {
-    const selected_loginid = typeof window !== 'undefined' ? localStorage.getItem('active_loginid') || '' : '';
-    const cached_selected_account = getStoredProfitdockAccounts().find(
-        account => account.loginid === selected_loginid
-    );
+    const cached_accounts = getStoredProfitdockAccounts();
     let normalized_accounts = mergeStoredAccounts(
         ([
-            ...(cached_selected_account ? [cached_selected_account] : []),
+            ...cached_accounts,
             ...seed_accounts,
         ]
             .map(account => normalizeOptionsAccount(account, access_token))
