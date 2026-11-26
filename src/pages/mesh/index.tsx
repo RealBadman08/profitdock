@@ -625,25 +625,9 @@ const MeshPage = observer(() => {
         return accountFromHook || getActiveStoredAccount();
     }, [accountList, activeLoginid]);
     const ensureTradingApi = useCallback(async () => {
-        let currentAccount = activeAccount;
+        const currentAccount = activeAccount;
         if (!currentAccount?.loginid) {
             throw new Error('Log in to an account before Mesh can execute trades.');
-        }
-
-        if (!client.is_dummy_active && !isDemoAccount(currentAccount)) {
-            const demoAccount =
-                accountList.find(account => isDemoAccount(account)) ||
-                getStoredProfitdockAccounts().find(account => isDemoAccount(account));
-
-            if (!demoAccount) {
-                throw new Error('Mesh trades are demo-only, but no demo account is available.');
-            }
-
-            currentAccount = demoAccount;
-            localStorage.setItem('active_loginid', demoAccount.loginid);
-            if (demoAccount.token) localStorage.setItem('authToken', demoAccount.token);
-            client.setLoginId(demoAccount.loginid);
-            if (demoAccount.currency) client.setCurrency(demoAccount.currency);
         }
 
         if (localStorage.getItem('active_loginid') !== currentAccount.loginid) {

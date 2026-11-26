@@ -1,9 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { observer } from 'mobx-react-lite';
-import { MarketIcon } from '@/components/market/market-icon';
 import { isCustomLegacyOAuthDomain } from '@/components/shared/utils/config/config';
-import { TradeTypeIcon } from '@/components/trade-type/trade-type-icon';
 import { api_base } from '@/external/bot-skeleton/services/api/api-base';
 import { getProfitdockPublicSocketUrl } from '@/external/bot-skeleton/services/api/appId';
 import {
@@ -19,6 +17,7 @@ import { useProfitdockPersistentState } from '@/hooks/useProfitdockPersistentSta
 import { useStore } from '@/hooks/useStore';
 import { mirrorCopyTradingContractParameters } from '@/utils/copy-trading-execution';
 import {
+    clearProfitdockTradeStatus,
     emitProfitdockTradeStatus,
     subscribeProfitdockTradeStart,
     subscribeProfitdockTradeStop,
@@ -142,7 +141,7 @@ const isDigitMatchCandidateMarket = (market: MatchMarket) =>
 const getActiveStoredAccount = () => {
     const activeLoginId = localStorage.getItem('active_loginid') || api_base.account_id || '';
     const accounts = getStoredProfitdockAccounts();
-    return accounts.find(account => account.loginid === activeLoginId) || accounts[0] || null;
+    return activeLoginId ? accounts.find(account => account.loginid === activeLoginId) || null : accounts[0] || null;
 };
 const isDerivSocketOpen = () => Number(getDerivApi()?.connection?.readyState) === WebSocket.OPEN;
 const hasTradingSession = () => {
@@ -152,8 +151,8 @@ const hasTradingSession = () => {
 
     return Boolean(
         isDerivSocketOpen() &&
-            selectedAccountOk &&
-            (isCustomLegacyOAuthDomain() ? api_base.has_authenticated_profitdock_socket : api_base.is_authorized)
+        selectedAccountOk &&
+        (isCustomLegacyOAuthDomain() ? api_base.has_authenticated_profitdock_socket : api_base.is_authorized)
     );
 };
 const toPositiveNumber = (value: string | number, fallback = 0) => {
@@ -164,7 +163,8 @@ const toPredictionCount = (value: string | number) => {
     const parsed = Math.trunc(Number(value));
     return Number.isFinite(parsed) ? parsed : 0;
 };
-const formatMoney = (value: number, currency: string) => `${value >= 0 ? '+' : '-'}${Math.abs(value).toFixed(2)} ${currency}`;
+const formatMoney = (value: number, currency: string) =>
+    `${value >= 0 ? '+' : '-'}${Math.abs(value).toFixed(2)} ${currency}`;
 const formatPercent = (value: number) => `${(value * 100).toFixed(1)}%`;
 
 const buildDigitModel = (digits: number[]): DigitModel => {
@@ -300,9 +300,16 @@ const requestProposalThenBuy = async ({
     proposalPayload[isCustomLegacyOAuthDomain() ? 'underlying_symbol' : 'symbol'] = symbol;
 
     const proposalResponse = normalizeApiMessage<ProposalResponse>(await api.send(proposalPayload));
-    if (proposalResponse?.error || !proposalResponse?.proposal?.id || typeof proposalResponse.proposal.ask_price !== 'number') {
+    if (
+        proposalResponse?.error ||
+        !proposalResponse?.proposal?.id ||
+        typeof proposalResponse.proposal.ask_price !== 'number'
+    ) {
         throw new Error(
-            [proposalResponse?.error?.code, proposalResponse?.error?.message || 'Unable to request a MatchTool proposal.']
+            [
+                proposalResponse?.error?.code,
+                proposalResponse?.error?.message || 'Unable to request a MatchTool proposal.',
+            ]
                 .filter(Boolean)
                 .join(': ')
         );
@@ -330,7 +337,15 @@ const requestProposalThenBuy = async ({
 
 const ResultBadge = ({ result }: { result: RoundRow['result'] }) => (
     <span className={`matchtool-page__result matchtool-page__result--${result}`}>
-        {result === 'won' ? 'Win' : result === 'lost' ? 'Loss' : result === 'error' ? 'Error' : result === 'placed' ? 'Placed' : 'Pending'}
+        {result === 'won'
+            ? 'Win'
+            : result === 'lost'
+              ? 'Loss'
+              : result === 'error'
+                ? 'Error'
+                : result === 'placed'
+                  ? 'Placed'
+                  : 'Pending'}
     </span>
 );
 
@@ -347,7 +362,7 @@ const MatchtoolPage = observer(() => {
     const [isLoadingMarkets, setIsLoadingMarkets] = useState(true);
     const [isLoadingAnalysis, setIsLoadingAnalysis] = useState(false);
     const [isRunning, setIsRunning] = useState(false);
-    const [feedback, setFeedback] = useState<string | null>(null);
+    const [, setFeedback] = useState<string | null>(null);
     const [roundRows, setRoundRows] = useState<RoundRow[]>([]);
     const stopRequestedRef = useRef(false);
     const runningRef = useRef(false);
@@ -384,8 +399,9 @@ const MatchtoolPage = observer(() => {
     }, [model]);
 
     const activeAccount = useMemo(() => {
-        const accountFromHook =
-            accountList.find(account => account.loginid === activeLoginid) || accountList.find(account => isDemoAccount(account));
+        const accountFromHook = activeLoginid
+            ? accountList.find(account => account.loginid === activeLoginid)
+            : accountList.find(account => isDemoAccount(account));
         return accountFromHook || getActiveStoredAccount();
     }, [accountList, activeLoginid]);
 
@@ -414,7 +430,7 @@ const MatchtoolPage = observer(() => {
         }
 
         return api;
-    }, [activeAccount]);
+    }, [accountList, activeAccount, client]);
 
     useEffect(() => {
         let isCancelled = false;
@@ -428,21 +444,23 @@ const MatchtoolPage = observer(() => {
                     activeSymbols = (response.active_symbols || []).map(m => ({
                         ...m,
                         symbol: m.symbol || m.underlying_symbol,
-                        display_name: m.display_name || m.underlying_symbol_name
+                        display_name: m.display_name || m.underlying_symbol_name,
                     })) as any;
                 }
 
                 const candidates = activeSymbols
                     .filter(isDigitMatchCandidateMarket)
                     .sort((left, right) => (left.display_order || 0) - (right.display_order || 0));
-                
+
                 if (isCancelled) return;
-                
+
                 setMarkets(candidates);
                 setSelectedMarket(previous =>
                     candidates.some(market => market.symbol === previous)
                         ? previous
-                        : candidates.find(market => market.symbol === '1HZ10V')?.symbol || candidates[0]?.symbol || previous
+                        : candidates.find(market => market.symbol === '1HZ10V')?.symbol ||
+                          candidates[0]?.symbol ||
+                          previous
                 );
                 if (!candidates.length) setFeedback('No confirmed Digit Match markets are available right now.');
             } catch (error) {
@@ -509,7 +527,11 @@ const MatchtoolPage = observer(() => {
                 window.clearTimeout(timeout);
                 const nextPipSize = typeof data.pip_size === 'number' ? data.pip_size : marketPipSize;
                 setPipSize(nextPipSize);
-                setAnalysisDigits(data.history.prices.map(price => getDigitFromPrice(Number(price), nextPipSize)).slice(-analysisTickCount));
+                setAnalysisDigits(
+                    data.history.prices
+                        .map(price => getDigitFromPrice(Number(price), nextPipSize))
+                        .slice(-analysisTickCount)
+                );
                 setIsLoadingAnalysis(false);
                 if (!hasRequestedStream) {
                     hasRequestedStream = true;
@@ -547,13 +569,15 @@ const MatchtoolPage = observer(() => {
 
     useEffect(() => {
         emitProfitdockTradeStatus({
-            canStart: Boolean(markets.length),
+            canStart: Boolean(selectedMarketInfo),
             canStop: isRunning,
             feature: MATCHTOOL_FEATURE,
-            label: isRunning ? localize('MatchTool running') : localize('MatchTool ready'),
+            label: isRunning ? localize('MatchTool is running') : localize('MatchTool is not running'),
             running: isRunning,
         });
-    }, [isRunning]);
+
+        return () => clearProfitdockTradeStatus(MATCHTOOL_FEATURE);
+    }, [isRunning, selectedMarketInfo]);
 
     useEffect(
         () =>
@@ -587,20 +611,24 @@ const MatchtoolPage = observer(() => {
             return;
         }
 
+        const picks = pickTopDigits(analysisDigits, predictions);
+        if (!picks.length) {
+            setFeedback('Wait for the live digit analysis to finish before running MatchTool.');
+            return;
+        }
+
         stopRequestedRef.current = false;
         runningRef.current = true;
         setIsRunning(true);
         setFeedback(null);
 
         try {
-            const picks = pickTopDigits(analysisDigits, predictions);
             console.log('[MATCHTOOL]', 'picks=', picks);
             setRoundRows(picks.map(pick => ({ ...pick, result: 'pending' })));
 
             if (stopRequestedRef.current) {
                 throw new Error('MatchTool stopped before trades were placed.');
             }
-
 
             // --- VIRTUAL MODE ---
             if (client.is_dummy_active) {
@@ -636,7 +664,9 @@ const MatchtoolPage = observer(() => {
                     })
                 );
                 const anyFailed = results.some(r => r.status === 'rejected');
-                setFeedback(anyFailed ? 'Some trades failed — check your demo account balance.' : 'MatchTool round complete.');
+                setFeedback(
+                    anyFailed ? 'Some trades failed — check your demo account balance.' : 'MatchTool round complete.'
+                );
                 return;
             }
 
@@ -685,7 +715,11 @@ const MatchtoolPage = observer(() => {
         } catch (error) {
             console.error('[MATCHTOOL ERROR]', error);
             setFeedback(error instanceof Error ? error.message : 'Unable to run MatchTool.');
-            setRoundRows(previous => previous.map(row => (row.result === 'pending' || row.result === 'placed' ? { ...row, result: 'error' } : row)));
+            setRoundRows(previous =>
+                previous.map(row =>
+                    row.result === 'pending' || row.result === 'placed' ? { ...row, result: 'error' } : row
+                )
+            );
         } finally {
             stopRequestedRef.current = false;
             runningRef.current = false;
@@ -715,10 +749,12 @@ const MatchtoolPage = observer(() => {
             <div className='matchtool-page__shell'>
                 <section className='matchtool-page__controls'>
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-                        <label className='matchtool-page__field matchtool-page__field--market' htmlFor='matchtool-market' style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
-                            <span style={{ marginBottom: '8px' }}>{localize('Market')}</span>
+                        <label
+                            className='matchtool-page__field matchtool-page__field--market'
+                            htmlFor='matchtool-market'
+                        >
+                            <span>{localize('Market')}</span>
                             <div className='matchtool-page__select-wrap'>
-                                <MarketIcon type={selectedMarketInfo?.symbol || selectedMarket || 'unknown'} size='sm' />
                                 <select
                                     disabled={isLoadingMarkets || !markets.length || isRunning}
                                     id='matchtool-market'
@@ -735,7 +771,11 @@ const MatchtoolPage = observer(() => {
                             </div>
                         </label>
 
-                        <label className='matchtool-page__field' htmlFor='matchtool-stake' style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
+                        <label
+                            className='matchtool-page__field'
+                            htmlFor='matchtool-stake'
+                            style={{ display: 'flex', flexDirection: 'column', margin: 0 }}
+                        >
                             <span style={{ marginBottom: '8px' }}>{localize('Stake')}</span>
                             <input
                                 disabled={isRunning}
@@ -749,7 +789,11 @@ const MatchtoolPage = observer(() => {
                             />
                         </label>
 
-                        <label className='matchtool-page__field' htmlFor='matchtool-analysis-ticks' style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
+                        <label
+                            className='matchtool-page__field'
+                            htmlFor='matchtool-analysis-ticks'
+                            style={{ display: 'flex', flexDirection: 'column', margin: 0 }}
+                        >
                             <span style={{ marginBottom: '8px' }}>{localize('Ticks')}</span>
                             <input
                                 disabled={isRunning}
@@ -768,7 +812,11 @@ const MatchtoolPage = observer(() => {
                             />
                         </label>
 
-                        <label className='matchtool-page__field' htmlFor='matchtool-predictions' style={{ display: 'flex', flexDirection: 'column', margin: 0 }}>
+                        <label
+                            className='matchtool-page__field'
+                            htmlFor='matchtool-predictions'
+                            style={{ display: 'flex', flexDirection: 'column', margin: 0 }}
+                        >
                             <span style={{ marginBottom: '8px' }}>{localize('Predictions')}</span>
                             <input
                                 disabled={isRunning}
@@ -788,8 +836,20 @@ const MatchtoolPage = observer(() => {
                         </label>
                     </div>
 
-                    <div className='matchtool-page__run-container' style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginTop: '16px', width: '100%' }}>
-                        <div className='matchtool-page__top-digits' style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+                    <div
+                        className='matchtool-page__run-container'
+                        style={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '16px',
+                            marginTop: '16px',
+                            width: '100%',
+                        }}
+                    >
+                        <div
+                            className='matchtool-page__top-digits'
+                            style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}
+                        >
                             {Array.from({ length: 10 }, (_, digit) => (
                                 <div
                                     key={digit}
@@ -799,44 +859,62 @@ const MatchtoolPage = observer(() => {
                                 </div>
                             ))}
                         </div>
-                        <button className='matchtool-page__run' disabled={isRunning || !markets.length} onClick={handleRun} type='button' style={{ width: '100%' }}>
-                            <span className='matchtool-page__play' />
-                            {isRunning ? 'Running' : 'Run'}
-                        </button>
                     </div>
                 </section>
-
-                {feedback && <div className='matchtool-page__notice'>{feedback}</div>}
 
                 <section className='matchtool-page__analysis'>
-                    <div className='matchtool-page__chart' aria-busy={isLoadingAnalysis} style={{ background: 'transparent' }}>
+                    <div
+                        className='matchtool-page__chart'
+                        aria-busy={isLoadingAnalysis}
+                        style={{ background: 'transparent' }}
+                    >
                         {isLoadingAnalysis
                             ? Array.from({ length: 10 }).map((_, digit) => (
-                                <div className='matchtool-page__bar-cell' key={digit}>
-                                    <span style={{ background: 'rgba(128,128,128,0.3)', borderRadius: '4px', width: '100%', height: '12px', display: 'block', animation: 'pulse 1.5s ease-in-out infinite' }} />
-                                    <div className='matchtool-page__bar-track' style={{ background: 'transparent' }}>
-                                        <div className='matchtool-page__bar' style={{ height: '60%', background: 'rgba(128,128,128,0.2)', borderRadius: '4px', animation: 'pulse 1.5s ease-in-out infinite' }} />
-                                    </div>
-                                    <b>{digit}</b>
-                                </div>
+                                  <div className='matchtool-page__bar-cell' key={digit}>
+                                      <span
+                                          style={{
+                                              background: 'rgba(128,128,128,0.3)',
+                                              borderRadius: '4px',
+                                              width: '100%',
+                                              height: '12px',
+                                              display: 'block',
+                                              animation: 'pulse 1.5s ease-in-out infinite',
+                                          }}
+                                      />
+                                      <div className='matchtool-page__bar-track' style={{ background: 'transparent' }}>
+                                          <div
+                                              className='matchtool-page__bar'
+                                              style={{
+                                                  height: '60%',
+                                                  background: 'rgba(128,128,128,0.2)',
+                                                  borderRadius: '4px',
+                                                  animation: 'pulse 1.5s ease-in-out infinite',
+                                              }}
+                                          />
+                                      </div>
+                                      <b>{digit}</b>
+                                  </div>
                               ))
                             : model.counts.map((count, digit) => {
-                                const height = Math.max(6, (count / maxCount) * 100);
-                                return (
-                                    <div className='matchtool-page__bar-cell' key={digit}>
-                                        <span>{formatPercent(model.frequencies[digit] || 0)}</span>
-                                        <div className='matchtool-page__bar-track' style={{ background: 'transparent' }}>
-                                            <div className='matchtool-page__bar' style={{ height: `${height}%`, backgroundColor: getBarColor(count) }} />
-                                        </div>
-                                        <b>{digit}</b>
-                                    </div>
-                                );
-                              })
-                        }
+                                  const height = Math.max(6, (count / maxCount) * 100);
+                                  return (
+                                      <div className='matchtool-page__bar-cell' key={digit}>
+                                          <span>{formatPercent(model.frequencies[digit] || 0)}</span>
+                                          <div
+                                              className='matchtool-page__bar-track'
+                                              style={{ background: 'transparent' }}
+                                          >
+                                              <div
+                                                  className='matchtool-page__bar'
+                                                  style={{ height: `${height}%`, backgroundColor: getBarColor(count) }}
+                                              />
+                                          </div>
+                                          <b>{digit}</b>
+                                      </div>
+                                  );
+                              })}
                     </div>
                 </section>
-
-
             </div>
         </div>
     );

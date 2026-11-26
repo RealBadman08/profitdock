@@ -964,25 +964,9 @@ const FlipperSwitcherPage = observer(() => {
             return publicApi;
         }
 
-        let currentAccount = activeAccount;
+        const currentAccount = activeAccount;
         if (!currentAccount?.loginid) {
-            throw new Error(localize('Log in to a demo account before running Flipper Switcher.'));
-        }
-
-        if (!store.client.is_dummy_active && !isDemoAccount(activeAccount)) {
-            const demoAccount =
-                accountList.find(account => isDemoAccount(account)) ||
-                getStoredProfitdockAccounts().find(account => isDemoAccount(account));
-
-            if (!demoAccount) {
-                throw new Error(localize('Flipper Switcher trades are demo-only, but no demo account is available.'));
-            }
-
-            currentAccount = demoAccount;
-            localStorage.setItem('active_loginid', demoAccount.loginid);
-            if (demoAccount.token) localStorage.setItem('authToken', demoAccount.token);
-            store.client.setLoginId(demoAccount.loginid);
-            if (demoAccount.currency) store.client.setCurrency(demoAccount.currency);
+            throw new Error(localize('Log in to a Deriv account before running Flipper Switcher.'));
         }
 
         if (localStorage.getItem('active_loginid') !== currentAccount.loginid) {
