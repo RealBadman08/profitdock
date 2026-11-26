@@ -369,13 +369,25 @@ export const ensureProfitdockOptionsAccounts = async (
             .filter(Boolean) as TStoredAccount[]) || []
     );
 
-    if (!normalized_accounts.length) {
+    // Refresh the account list on every authenticated bootstrap so a real Options
+    // account created or linked after the original login is visible in the switcher.
+    // Keep the cached/seed accounts as a fallback when the live refresh is unavailable.
+    try {
         const fetched_accounts = await fetchProfitdockOptionsAccounts(access_token);
         normalized_accounts = mergeStoredAccounts(
-            fetched_accounts
-                .map(account => normalizeOptionsAccount(account, access_token))
-                .filter(Boolean) as TStoredAccount[]
+            [
+                ...normalized_accounts,
+                ...fetched_accounts
+                    .map(account => normalizeOptionsAccount(account, access_token))
+                    .filter(Boolean),
+            ] as TStoredAccount[]
         );
+    } catch (error) {
+        if (!normalized_accounts.length) {
+            throw error;
+        }
+
+        console.warn('[ProfitDock Auth] Live account refresh failed. Using the stored Options account list.', error);
     }
 
     const existing_account_types = new Set(
